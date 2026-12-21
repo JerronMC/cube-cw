@@ -150,3 +150,57 @@ btn($('start'),'Use without camera',()=>{$('start').hidden=true;reset();show('fi
 btn($('start'),'Open last cube',()=>{let d;try{d=JSON.parse(localStorage.getItem('cw'));}catch(e){}
   if(!d)return $('err').textContent='No saved cube yet.';({N,stickers,palette,bodyDark}=d);phase='live';sol=null;makeCube();$('start').hidden=true;show('solve');});
 show('scan');
+
+/* 2.1: solid tiles, hue colors, lighter load, reliable follow, turn counter */
+const nameOf=([r,g_,b])=>{const M=Math.max(r,g_,b),d=M-Math.min(r,g_,b);if(d/(M||1)<.28)return 4;
+  let h=60*(M===r?(g_-b)/d:M===g_?2+(b-r)/d:4+(r-g_)/d);if(h<0)h+=360;return h<10||h>=330?1:h<42?3:h<80?5:h<170?0:h<270?2:1;};
+el('style',document.head,`button,select{backdrop-filter:none;background:#252b4a;border:0;min-height:44px;box-shadow:0 2px 0 #0006}button.main{background:var(--hi)}button:active{transform:translateY(2px)}
+#tabs{background:#0c0e1a;border-top:1px solid var(--line)}#msg{background:#0c0e1aee;font-weight:600}
+.count{font-size:44px;font-weight:800;line-height:1}.track{width:min(340px,90vw);height:8px;border-radius:4px;background:#fff2}.track b{display:block;height:100%;border-radius:4px;background:var(--hi)}`);
+renderer.setPixelRatio(Math.min(devicePixelRatio,1.25));
+const cam0=startCam;startCam=async()=>{await cam0();try{await stream.getVideoTracks()[0].applyConstraints({width:{ideal:640},height:{ideal:480},frameRate:{ideal:30}});}catch(e){}};
+
+let now=null;const looks0=looksLikeCube;looksLikeCube=(c,d)=>{now=c;return looks0(c,d);};
+drawGuide=()=>{g.clearRect(0,0,guide.width,guide.height);if(phase!=='scan'||!now)return;
+  const b=box(),c=b.size/N,x=facing==='user'?innerWidth-b.x-b.size:b.x;
+  now.forEach((cell,k)=>{const j=facing==='user'?N-1-k%N:k%N;g.fillStyle=`rgb(${STD[nameOf(cell.rgb)]})`;g.fillRect(x+j*c+5,b.y+(k/N|0)*c+5,c-10,c-10);});};
+
+const cap0=capture;capture=c=>{const f=scans.length;palette=[[120,125,145],...STD];
+  stickers.filter(t=>t.n+''===FACES[f].n+'').forEach((t,i)=>t.c=nameOf(c[i].rgb)+1);makeCube();cap0(c);};
+const build1=build;build=()=>{const ids=scans.map(f=>f.map(nameOf));
+  if(N!==3||STD.some((_,k)=>ids.flat().filter(x=>x===k).length!==9)||new Set(ids.map(f=>f[4])).size!==6){build1();return say('Some colors are unclear. Tap Fix colors and check them.');}
+  palette=STD.map(c=>[...c]);stickers=[];
+  FACES.forEach((F,f)=>ids[f].forEach((c,k)=>{const p=V(F.n).multiplyScalar(2).addScaledVector(V(F.r),2*(k%3)-2).addScaledVector(V(F.u),2-2*(k/3|0));stickers.push({p:p.toArray(),n:[...F.n],c});}));
+  phase='live';sol=null;makeCube();save();target.identity();undo.hidden=true;$('cap').hidden=true;$('fix').hidden=false;now=null;layout();say('Inspection done. Show any side, then turn your cube.');};
+
+const moveOf=t=>{const f=t[0],a={R:0,L:0,U:1,D:1,F:2,B:2}[f],s='RUF'.includes(f)?1:-1;return{a,v:2*s,q:t[1]==='2'?2:t[1]==="'"?s:-s};};
+const ALL=[...'RLUDFB'].flatMap(f=>[f,f+"'",f+'2']);
+let turnsSeen=0,view=null,prevKey='',hold=0;
+recognise=c=>{if(anim||playing)return;const ids=c.map(x=>nameOf(x.rgb)),key=ids+'';hold=key===prevKey?hold+1:0;prevKey=key;
+  const read=(list,f)=>turns4(readFace(list,FACES[f]).map(x=>nameOf(palette[x])));
+  let best={score:0};FACES.forEach((_,f)=>read(stickers,f).forEach((t,k)=>{const score=t.filter((x,i)=>x===ids[i]).length,q=viewQuat(f,k),near=Math.abs(q.dot(target));
+    if(score>best.score||(score===best.score&&near>best.near))best={score,near,q,f,k};}));
+  if(best.score===ids.length){view=best;target.slerp(best.q,.6);return;}
+  if(N===3&&view&&hold===3&&$('turns').checked){const hit=ALL.filter(n=>read(moved(stickers,moveOf(n)),view.f)[view.k]+''===key);
+    if(hit.length===1){const m=moveOf(hit[0]);turnsSeen++;if(sol&&sol[step]===hit[0]){step++;}else sol=null;
+      anim={m,t:0,dur:220,set:parts.filter(p=>p.g[m.a]===m.v).map(p=>({p,pos:p.m.position.clone(),q:p.m.quaternion.clone()}))};say(`Turn detected: ${hit[0]}. Total ${turnsSeen}.`);return;}}
+  if(best.score>=ids.length*.75){view=best;target.slerp(best.q,.35);}};
+
+const anim0=animate;animate=dt=>{anim0(dt);
+  if(phase==='scan'){const f=scans.length?scans.length-1:0;model.quaternion.setFromEuler(new THREE.Euler(.45,-.6,0)).multiply(viewQuat(f,0));}};
+
+const solve0=solve;solve=()=>{if(phase==='live'&&FACES.every(F=>new Set(readFace(stickers,F)).size===1)){sol=null;playing=false;return say('Your cube is already solved. No turns needed.');}solve0();};
+solvePanel=()=>{if(!sol){const r=el('div',panel,'','row');btn(r,ic('fill','Fill colors'),()=>show('fill'));btn(r,ic('scan','Use camera'),()=>{show('scan');reset();});btn(r,ic('solve','Solve'),()=>solve(),'main');return;}
+  el('div',panel,`${step} / ${sol.length}`,'count');el('div',panel,step<sol.length?`Next: ${sol[step]}. ${sol.length-step} turns left`:'Solved');
+  el('div',panel,`<b style="width:${step/sol.length*100}%"></b>`,'track');const r=el('div',panel,'','row');
+  btn(r,ic('prev','Back'),()=>{playing=false;turn(-1);});btn(r,playing?ic('pause','Pause'):ic('play','Start'),()=>{playing=!playing;wait=0;show('solve');},'main');btn(r,ic('next','Next'),()=>{playing=false;turn(1);});
+  const s=el('select',r,[.1,.25,.5,1,2,3,5,10].map(v=>`<option value="${v}">${v}x</option>`).join(''));s.value=speed;s.onchange=()=>speed=+s.value;};
+show(tab);
+
+/* 2.2: stickerless cubes and busy backgrounds */
+$('frame').checked=false;
+looksLikeCube=(c,d)=>{now=c;
+  const ok=c.filter(({rgb,sd})=>{const M=Math.max(...rgb),s=(M-Math.min(...rgb))/(M||1);return sd<45&&((s>.5&&M>60)||(s<.2&&M>150));}).length;
+  if(ok<c.length*.85)return false;
+  if(c.some(x=>nameOf(x.rgb)!==4))return true;
+  let gap=0;for(let k=1;k<N;k++)gap=Math.max(gap,dist(lab(patch(d,k*160/N,80,2).rgb),lab(patch(d,(k-.5)*160/N,80,2).rgb)));return gap>3;};
