@@ -1,0 +1,335 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Cube CW</title>
+<script src="three.min.js"></script>
+<style>
+:root{--bg:#171a2b;--ink:#f4f6ff;--line:#ffffff2e;--hi:#ffd23f}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif}
+video,#gl,#guide{position:fixed}
+video{inset:0;width:100%;height:100%;object-fit:cover}
+#guide{inset:0;width:100%;height:100%;pointer-events:none}
+#gl{touch-action:none;pointer-events:none}
+.bar{position:fixed;left:0;right:0;display:flex;gap:8px;justify-content:center;flex-wrap:wrap;padding:10px;z-index:3}
+#top{top:env(safe-area-inset-top)}
+#bottom{bottom:env(safe-area-inset-bottom)}
+button,select{font:600 14px system-ui;color:var(--ink);background:#171a2bdd;border:1px solid var(--line);border-radius:10px;padding:10px 14px}
+button.main{background:var(--hi);color:#171a2b;border:0}
+#msg{position:fixed;left:12px;right:12px;bottom:calc(68px + env(safe-area-inset-bottom));text-align:center;background:#171a2bdd;border-radius:12px;padding:10px;z-index:2}
+.sheet{position:fixed;inset:0;background:var(--bg);z-index:5;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:24px;text-align:center;overflow:auto}
+.sheet label{display:flex;justify-content:space-between;align-items:center;gap:12px;width:min(330px,100%)}
+h1{font-size:34px}
+[hidden]{display:none!important}
+#net{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;width:min(360px,100%)}
+.face{display:grid;gap:1px}
+.face i{aspect-ratio:1;border-radius:2px}
+#fps{position:fixed;right:8px;top:calc(62px + env(safe-area-inset-top));font-size:12px;opacity:.7}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay></video>
+<canvas id="guide"></canvas>
+<canvas id="gl"></canvas>
+<div id="fps"></div>
+<div class="bar" id="top">
+  <button id="flip">Switch camera</button><button id="full">Fullscreen</button><button id="set">Settings</button>
+</div>
+<div id="msg" role="status"></div>
+<div class="bar" id="bottom">
+  <button class="main" id="cap">Capture side</button><button id="fix" hidden>Fix colors</button><button id="again">Scan again</button>
+</div>
+
+<div class="sheet" id="start">
+  <h1>Cube CW</h1>
+  <p>Show your Rubik’s Cube to the camera. After 6 sides, the 3D cube follows the one in your hand.</p>
+  <label>Cube size <select id="size"><option value="2">2×2</option><option value="3" selected>3×3</option><option value="4">4×4</option><option value="5">5×5</option></select></label>
+  <button class="main" id="go">Allow camera and go fullscreen</button>
+  <p id="err"></p>
+</div>
+
+<div class="sheet" id="settings" hidden>
+  <h1>Settings</h1>
+  <label>Auto capture <input type="checkbox" id="auto" checked></label>
+  <label>Follow motion <input type="checkbox" id="follow" checked></label>
+  <label>Detect layer turns <input type="checkbox" id="turns" checked></label>
+  <label>Mirror on front camera <input type="checkbox" id="mirror" checked></label>
+  <label>Voice messages <input type="checkbox" id="voice"></label>
+  <label>Motion strength <input type="range" id="sens" min="0.4" max="2.5" step="0.1" value="1.2"></label>
+  <label>Smoothness <input type="range" id="smooth" min="0.05" max="0.6" step="0.05" value="0.25"></label>
+  <label>3D cube size <input type="range" id="zoom" min="0.6" max="1.4" step="0.05" value="1"></label>
+  <button class="main" id="close">Done</button>
+</div>
+
+<div class="sheet" id="editor" hidden>
+  <p>Tap a wrong sticker to change its color.</p>
+  <div id="net"></div>
+  <button class="main" id="editDone">Done</button>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+const video=$('v'),guide=$('guide'),g=guide.getContext('2d');
+let facing='environment',stream,N=3,phase='scan',scans=[],stable=0,last=null,palette=[],stickers=[],bodyDark=true;
+const V=(a)=>new THREE.Vector3(...a);
+// faces in scan order: normal, right, up
+const FACES=[
+ {n:[0,0,1],r:[1,0,0],u:[0,1,0],tip:'Hold one side flat inside the square.'},
+ {n:[1,0,0],r:[0,0,-1],u:[0,1,0],tip:'Turn the whole cube left to show the next side.'},
+ {n:[0,0,-1],r:[-1,0,0],u:[0,1,0],tip:'Turn left again.'},
+ {n:[-1,0,0],r:[0,0,1],u:[0,1,0],tip:'Turn left once more.'},
+ {n:[0,1,0],r:[1,0,0],u:[0,0,-1],tip:'Turn left to your first side, then tilt the top toward the camera.'},
+ {n:[0,-1,0],r:[1,0,0],u:[0,0,1],tip:'Go back to your first side, then tilt the bottom toward the camera.'}];
+
+function say(t){$('msg').textContent=t;if($('voice').checked&&window.speechSynthesis){speechSynthesis.cancel();speechSynthesis.speak(new SpeechSynthesisUtterance(t));}}
+
+/* camera */
+async function startCam(){
+  if(stream)stream.getTracks().forEach(t=>t.stop());
+  stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:facing,width:{ideal:1280},height:{ideal:720},frameRate:{ideal:60}},audio:false});
+  video.srcObject=stream;await video.play();applyMirror();prev=null;
+}
+function applyMirror(){
+  const front=facing==='user';
+  video.style.transform=front?'scaleX(-1)':'';
+  $('gl').style.transform=front&&$('mirror').checked?'scaleX(-1)':'';
+}
+function goFull(){const d=document.documentElement;const f=d.requestFullscreen||d.webkitRequestFullscreen;if(f)Promise.resolve(f.call(d)).catch(()=>{});else say('This browser has no fullscreen. Add the page to your Home Screen instead.');}
+
+/* sampling */
+const sc=document.createElement('canvas');sc.width=sc.height=160;
+const s=sc.getContext('2d',{willReadFrequently:true});
+function box(){const w=innerWidth,h=innerHeight,size=Math.min(w*.68,h*.36);return{x:(w-size)/2,y:h*.14,size};}
+function grab(){
+  const b=box(),vw=video.videoWidth,vh=video.videoHeight;if(!vw)return null;
+  const k=Math.max(innerWidth/vw,innerHeight/vh),ox=(innerWidth-vw*k)/2,oy=(innerHeight-vh*k)/2;
+  s.drawImage(video,(b.x-ox)/k,(b.y-oy)/k,b.size/k,b.size/k,0,0,160,160);
+  return s.getImageData(0,0,160,160).data;
+}
+function patch(d,cx,cy,r){
+  let R=0,G=0,B=0,q=0,n=0;
+  for(let y=cy-r|0;y<=cy+r;y++)for(let x=cx-r|0;x<=cx+r;x++){const i=(y*160+x)*4;R+=d[i];G+=d[i+1];B+=d[i+2];const l=(d[i]+d[i+1]+d[i+2])/3;q+=l*l;n++;}
+  R/=n;G/=n;B/=n;const l=(R+G+B)/3;
+  return{rgb:[R,G,B],sd:Math.sqrt(Math.max(0,q/n-l*l))};
+}
+function cells(d){const c=160/N,o=[];for(let i=0;i<N;i++)for(let j=0;j<N;j++)o.push(patch(d,(j+.5)*c,(i+.5)*c,c*.18));return o;}
+function lab([r,g_,b]){
+  const f=v=>{v/=255;return v>.04045?((v+.055)/1.055)**2.4:v/12.92};r=f(r);g_=f(g_);b=f(b);
+  const h=t=>t>.008856?Math.cbrt(t):7.787*t+16/116;
+  const x=h((r*.4124+g_*.3576+b*.1805)/.95047),y=h(r*.2126+g_*.7152+b*.0722),z=h((r*.0193+g_*.1192+b*.9505)/1.089);
+  return[116*y-16,500*(x-y),200*(y-z)];
+}
+const dist=(a,b)=>Math.hypot((a[0]-b[0])*.6,a[1]-b[1],a[2]-b[2]);
+function looksLikeCube(c,d){
+  const ok=c.filter(({rgb,sd})=>{const M=Math.max(...rgb),m=Math.min(...rgb),sat=(M-m)/(M||1);return sd<28&&((sat>.4&&M>70)||(sat<.25&&M>140));}).length;
+  const step=160/N;let gap=0,n=0;
+  for(let k=1;k<N;k++)for(let j=0;j<N;j++){const p=patch(d,k*step,(j+.5)*step,2).rgb,q=patch(d,(k-.5)*step,(j+.5)*step,2).rgb;gap+=dist(lab(p),lab(q));n++;}
+  return ok>=c.length*.9&&gap/n>9;
+}
+
+/* grid rotation: clockwise */
+const rot=a=>a.map((_,k)=>{const i=k/N|0,j=k%N;return a[(N-1-j)*N+i];});
+const turns4=a=>{const o=[a];for(let i=0;i<3;i++)o.push(rot(o[i]));return o;};
+
+/* scanning */
+function seen(c){return scans.some(f=>turns4(f).some(t=>t.filter((x,i)=>dist(lab(x),lab(c[i].rgb))>18).length<=(N>2?1:0)));}
+function capture(c){
+  scans.push(c.map(x=>x.rgb));last=null;stable=0;
+  if(navigator.vibrate)navigator.vibrate(60);
+  if(scans.length<6){say(`Side ${scans.length} of 6 saved. ${FACES[scans.length].tip}`);return;}
+  build();
+}
+function build(){
+  const all=scans.flat().map(lab),rgb=scans.flat();
+  let cen;
+  if(N%2)cen=scans.map(f=>lab(f[(N*N-1)/2]));
+  else{cen=[all[0]];while(cen.length<6){let best=0,bd=-1;all.forEach((p,i)=>{const m=Math.min(...cen.map(c=>dist(c,p)));if(m>bd){bd=m;best=i;}});cen.push(all[best]);}}
+  const ids=all.map(p=>{const d=cen.map(c=>dist(p,c));return d.indexOf(Math.min(...d));});
+  palette=cen.map((_,k)=>{const m=rgb.filter((_,i)=>ids[i]===k);if(!m.length)return[128,128,128];return[0,1,2].map(c=>m.reduce((a,x)=>a+x[c],0)/m.length);});
+  // brighten so colors read well on screen
+  palette=palette.map(p=>{const k=Math.min(1.35,245/Math.max(...p,1));return p.map(v=>v*k|0);});
+  stickers=[];
+  FACES.forEach((F,f)=>{for(let i=0;i<N;i++)for(let j=0;j<N;j++){
+    const p=V(F.n).multiplyScalar(N-1).addScaledVector(V(F.r),2*j-(N-1)).addScaledVector(V(F.u),N-1-2*i);
+    stickers.push({p:p.toArray(),n:[...F.n],c:ids[f*N*N+i*N+j]});}});
+  phase='live';makeCube();target.identity();model.quaternion.identity();
+  $('cap').hidden=true;$('fix').hidden=false;layout();
+  say('Inspection done! Show your first side again, then rotate your cube.');
+}
+
+/* 3D */
+const renderer=new THREE.WebGLRenderer({canvas:$('gl'),alpha:true,antialias:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(32,1,.1,100);cam.position.z=11;
+scene.add(new THREE.AmbientLight(0xffffff,.75));
+const sun=new THREE.DirectionalLight(0xffffff,.45);sun.position.set(3,5,6);scene.add(sun);
+const model=new THREE.Group();scene.add(model);
+const target=new THREE.Quaternion();
+let parts=[],anim=null;
+function rounded(w,r){const h=w/2,p=new THREE.Shape();p.moveTo(-h+r,-h);p.lineTo(h-r,-h);p.quadraticCurveTo(h,-h,h,-h+r);p.lineTo(h,h-r);p.quadraticCurveTo(h,h,h-r,h);p.lineTo(-h+r,h);p.quadraticCurveTo(-h,h,-h,h-r);p.lineTo(-h,-h+r);p.quadraticCurveTo(-h,-h,-h+r,-h);return new THREE.ShapeGeometry(p);}
+function makeCube(){
+  model.clear();parts=[];const unit=3/N;
+  const bodyMat=new THREE.MeshLambertMaterial({color:bodyDark?0x0d0d10:0xbfc2c8});
+  const cube=new THREE.BoxGeometry(unit*.98,unit*.98,unit*.98),face=rounded(unit*(bodyDark?.84:.94),unit*.12);
+  const range=[...Array(N)].map((_,i)=>2*i-(N-1));
+  for(const x of range)for(const y of range)for(const z of range){
+    if(![x,y,z].some(v=>Math.abs(v)===N-1))continue;
+    const m=new THREE.Mesh(cube,bodyMat);m.position.set(x,y,z).multiplyScalar(unit/2);model.add(m);parts.push({m,g:[x,y,z]});
+  }
+  for(const t of stickers){
+    const c=palette[t.c],m=new THREE.Mesh(face,new THREE.MeshLambertMaterial({color:new THREE.Color(c[0]/255,c[1]/255,c[2]/255)}));
+    m.position.copy(V(t.p).multiplyScalar(unit/2).addScaledVector(V(t.n),unit*.495));
+    m.quaternion.setFromUnitVectors(V([0,0,1]),V(t.n));model.add(m);parts.push({m,g:t.p});
+  }
+}
+
+/* layer turns */
+function rv(v,a,q){ // rotate integer vector q quarter turns about axis a
+  const o=[...v],i=(a+1)%3,j=(a+2)%3;
+  for(let k=0;k<(q+4)%4;k++){const t=o[i];o[i]=-o[j];o[j]=t;}return o;}
+function moved(list,m){return list.map(t=>t.p[m.a]===m.v?{p:rv(t.p,m.a,m.q),n:rv(t.n,m.a,m.q),c:t.c}:t);}
+function readFace(list,F){
+  const map={};list.forEach(t=>map[t.p+'|'+t.n]=t.c);const o=[];
+  for(let i=0;i<N;i++)for(let j=0;j<N;j++){const p=V(F.n).multiplyScalar(N-1).addScaledVector(V(F.r),2*j-(N-1)).addScaledVector(V(F.u),N-1-2*i);o.push(map[p.toArray().map(Math.round)+'|'+F.n]);}
+  return o;
+}
+function viewQuat(f,k){
+  const F=FACES[f],m=new THREE.Matrix4().makeBasis(V(F.r),V(F.u),V(F.n));
+  const q=new THREE.Quaternion().setFromRotationMatrix(m).invert();
+  return new THREE.Quaternion().setFromAxisAngle(V([0,0,1]),-k*Math.PI/2).multiply(q);
+}
+let moveKey='',moveCount=0;
+function recognise(c){
+  const ids=c.map(x=>{const L=lab(x.rgb),d=palette.map(p=>dist(L,lab(p)));return d.indexOf(Math.min(...d));});
+  let best={score:0};
+  FACES.forEach((F,f)=>turns4(readFace(stickers,F)).forEach((t,k)=>{
+    const score=t.filter((x,i)=>x===ids[i]).length/ids.length;
+    if(score<.75)return;
+    const q=viewQuat(f,k),near=Math.abs(q.dot(target)); // prefer the view closest to where we are
+    if(score>best.score||(score===best.score&&near>best.near))best={score,q,near};
+  }));
+  if(best.q){target.slerp(best.q,best.score===1?.3:.15);}
+  if(best.score===1||!$('turns').checked||anim){moveCount=0;return;}
+  // which face is in front now, and does exactly one layer turn explain what we see?
+  let f=0,bn=-2;FACES.forEach((F,i)=>{const z=V(F.n).applyQuaternion(target).z;if(z>bn){bn=z;f=i;}});
+  if(bn<.92){moveCount=0;return;}
+  const found=[];
+  for(let a=0;a<3;a++)for(const v of[N-1,-(N-1)])for(const q of[1,-1,2]){
+    const m={a,v,q},after=readFace(moved(stickers,m),FACES[f]);
+    if(turns4(after).some((t,k)=>Math.abs(viewQuat(f,k).dot(target))>.9&&t.every((x,i)=>x===ids[i])))found.push(m);
+  }
+  const key=found.length===1?JSON.stringify(found[0]):'';
+  moveCount=key&&key===moveKey?moveCount+1:0;moveKey=key;
+  if(moveCount>=4){const m=found[0];anim={m,t:0,set:parts.filter(p=>p.g[m.a]===m.v).map(p=>({p,pos:p.m.position.clone(),q:p.m.quaternion.clone()}))};moveCount=0;}
+}
+function animate(dt){
+  if(!anim)return;anim.t=Math.min(1,anim.t+dt/220);
+  const {m}=anim,axis=V([0,0,0]).setComponent(m.a,1),r=new THREE.Quaternion().setFromAxisAngle(axis,m.q*Math.PI/2*anim.t*anim.t*(3-2*anim.t));
+  anim.set.forEach(o=>{o.p.m.position.copy(o.pos).applyQuaternion(r);o.p.m.quaternion.copy(r).multiply(o.q);});
+  if(anim.t===1){stickers=moved(stickers,m);makeCube();anim=null;}
+}
+
+/* motion tracking: solve shift + roll between frames */
+let prev=null;
+function track(d){
+  const W=40,G=new Float32Array(W*W);
+  for(let y=0;y<W;y++)for(let x=0;x<W;x++){let v=0;for(let a=0;a<4;a++)for(let b=0;b<4;b++){const i=((y*4+a)*160+x*4+b)*4;v+=d[i]+d[i+1]+d[i+2];}G[y*W+x]=v/48;}
+  const P=prev;prev=G;if(!P)return;
+  const A=[[0,0,0],[0,0,0],[0,0,0]],b=[0,0,0];let diff=0;
+  for(let y=1;y<W-1;y++)for(let x=1;x<W-1;x++){
+    const i=y*W+x,gx=(P[i+1]-P[i-1]+G[i+1]-G[i-1])/4,gy=(P[i+W]-P[i-W]+G[i+W]-G[i-W])/4,gt=G[i]-P[i];
+    const J=[gx,gy,(gy*(x-19.5)-gx*(y-19.5))/20];diff+=Math.abs(gt);
+    for(let r=0;r<3;r++){b[r]-=J[r]*gt;for(let c=0;c<3;c++)A[r][c]+=J[r]*J[c];}
+  }
+  if(diff/(38*38)<1.5)return; // still
+  for(let r=0;r<3;r++)A[r][r]+=800;
+  const M=new THREE.Matrix3().set(...A.flat()).invert(),w=V(b).applyMatrix3(M);
+  const k=$('sens').value/20,cl=v=>Math.max(-.25,Math.min(.25,v));
+  const e=new THREE.Euler(cl(w.y*k),cl(w.x*k),cl(-w.z/20));
+  target.premultiply(new THREE.Quaternion().setFromEuler(e)).normalize();
+}
+
+/* layout and loop */
+function layout(){
+  guide.width=innerWidth;guide.height=innerHeight;
+  const b=box(),live=phase==='live',el=$('gl');
+  const size=live?Math.min(innerWidth*.9,innerHeight*.36):Math.min(innerWidth*.3,150);
+  const left=live?(innerWidth-size)/2:8,top=live?Math.min(b.y+b.size+4,innerHeight-size-130):innerHeight-size-130;
+  el.style.left=left+'px';el.style.top=top+'px';renderer.setSize(size,size);
+}
+addEventListener('resize',layout);
+function drawGuide(good){
+  const b=box(),c=b.size/N;g.clearRect(0,0,guide.width,guide.height);
+  g.lineWidth=3;g.strokeStyle=good?'#ffd23f':'#ffffffaa';
+  for(let i=0;i<N;i++)for(let j=0;j<N;j++)g.strokeRect(b.x+j*c+4,b.y+i*c+4,c-8,c-8);
+}
+let t0=performance.now(),tick=0,frames=0,fpsT=t0;
+function loop(t){
+  requestAnimationFrame(loop);
+  const dt=Math.min(50,t-t0);t0=t;frames++;
+  if(t-fpsT>1000){$('fps').textContent=Math.round(frames*1000/(t-fpsT))+' fps';frames=0;fpsT=t;}
+  const busy=!$('settings').hidden||!$('editor').hidden||!$('start').hidden;
+  if(!busy&&++tick%2===0){
+    const d=grab();if(d){
+      const c=cells(d),cube=looksLikeCube(c,d);drawGuide(cube);
+      if(phase==='scan'){
+        const same=last&&c.every((x,i)=>dist(lab(x.rgb),lab(last[i].rgb))<10);
+        stable=cube&&same?stable+1:0;last=c;
+        if($('auto').checked&&stable>18&&!seen(c)){
+          if(!scans.length){const gap=patch(d,160/N,160/N,2).rgb;bodyDark=Math.max(...gap)<95;}
+          capture(c);
+        }
+      }else{
+        if($('follow').checked&&!anim)track(d);
+        if(cube)recognise(c);
+      }
+    }
+  }
+  if(phase==='scan')model.rotation.set(.45,t/1500,0);
+  else model.quaternion.slerp(target,1-Math.pow(1-$('smooth').value,dt/16.7));
+  model.scale.setScalar(+$('zoom').value);
+  animate(dt);renderer.render(scene,cam);
+}
+
+/* controls */
+function reset(){
+  N=+$('size').value;scans=[];last=null;stable=0;phase='scan';anim=null;prev=null;
+  palette=[[190,194,205]];stickers=[];
+  FACES.forEach(F=>{for(let i=0;i<N;i++)for(let j=0;j<N;j++){const p=V(F.n).multiplyScalar(N-1).addScaledVector(V(F.r),2*j-(N-1)).addScaledVector(V(F.u),N-1-2*i);stickers.push({p:p.toArray(),n:F.n,c:0});}});
+  makeCube();$('cap').hidden=false;$('fix').hidden=true;layout();say(FACES[0].tip);
+}
+$('go').onclick=async()=>{
+  goFull();
+  try{await startCam();$('start').hidden=true;reset();}
+  catch(e){$('err').textContent='Camera did not start. Open this page over https, allow camera access, then tap again. ('+e.name+')';}
+};
+$('flip').onclick=async()=>{facing=facing==='user'?'environment':'user';try{await startCam();}catch(e){say('That camera is not available.');facing=facing==='user'?'environment':'user';await startCam();}};
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():goFull();
+$('cap').onclick=()=>{const d=grab();if(!d)return;if(!scans.length)bodyDark=Math.max(...patch(d,160/N,160/N,2).rgb)<95;capture(cells(d));};
+$('again').onclick=()=>{const size=+$('size').value;N=size;$('start').hidden=false;};
+$('set').onclick=()=>$('settings').hidden=false;
+$('close').onclick=()=>{$('settings').hidden=true;applyMirror();};
+function drawNet(){
+  const net=$('net');net.innerHTML='';
+  // layout: top / left front right back / bottom
+  [null,4,null,null,3,0,1,2,null,5,null,null].forEach(f=>{
+    const div=document.createElement('div');div.className='face';div.style.gridTemplateColumns=`repeat(${N},1fr)`;
+    if(f!==null){const F=FACES[f];for(let i=0;i<N;i++)for(let j=0;j<N;j++){
+      const p=V(F.n).multiplyScalar(N-1).addScaledVector(V(F.r),2*j-(N-1)).addScaledVector(V(F.u),N-1-2*i).toArray().map(Math.round)+'';
+      const t=stickers.find(t=>t.p+''===p&&t.n+''===F.n+''),el=document.createElement('i');
+      el.style.background=`rgb(${palette[t.c]})`;el.onclick=()=>{t.c=(t.c+1)%6;drawNet();};div.appendChild(el);
+    }}
+    net.appendChild(div);
+  });
+}
+$('fix').onclick=()=>{$('editor').hidden=false;drawNet();};
+$('editDone').onclick=()=>{$('editor').hidden=true;makeCube();};
+layout();requestAnimationFrame(loop);
+</script>
+<script src="cube.js"></script>
+<script src="solve.js"></script>
+<script src="extra.js"></script>
+</body>
+</html>
