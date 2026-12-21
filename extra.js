@@ -204,3 +204,53 @@ looksLikeCube=(c,d)=>{now=c;
   if(ok<c.length*.85)return false;
   if(c.some(x=>nameOf(x.rgb)!==4))return true;
   let gap=0;for(let k=1;k<N;k++)gap=Math.max(gap,dist(lab(patch(d,k*160/N,80,2).rgb),lab(patch(d,(k-.5)*160/N,80,2).rgb)));return gap>3;};
+
+/* 3.0: live color sync, camera switch fallback, style presets */
+let syncOn=false;
+function startSync(){
+  reset();N=3;palette=STD.map(c=>[...c]);stickers=[];
+  FACES.forEach((F,f)=>{for(let k=0;k<9;k++){const p=V(F.n).multiplyScalar(2).addScaledVector(V(F.r),2*(k%3)-2).addScaledVector(V(F.u),2-2*(k/3|0));stickers.push({p:p.toArray(),n:[...F.n],c:f});}});
+  phase='live';makeCube();syncOn=true;now=null;$('follow').checked=false;$('cap').hidden=true;undo.hidden=true;layout();
+  say('Live sync on. Show your cube, then turn it slowly.');
+}
+btn($('bottom'),'Live sync',startSync,'main');
+const reset2=reset;reset=()=>{syncOn=false;$('follow').checked=true;reset2();};
+const rec2=recognise;recognise=c=>{if(!syncOn)rec2(c);};
+const sy=document.createElement('canvas'),sx=sy.getContext('2d',{willReadFrequently:true});
+setInterval(()=>{
+  const vw=video.videoWidth,vh=video.videoHeight;if(!syncOn||tab!=='scan'||!vw||!$('start').hidden||!$('settings').hidden)return;
+  const W=sy.width=90,H=sy.height=Math.round(90*vh/vw);sx.drawImage(video,0,0,W,H);const d=sx.getImageData(0,0,W,H).data;
+  const m=new Int8Array(W*H).fill(-1);
+  for(let i=0;i<W*H;i++){const p=[d[i*4],d[i*4+1],d[i*4+2]],M=Math.max(...p),s=(M-Math.min(...p))/(M||1);if(s>.6&&M>90)m[i]=nameOf(p);}
+  let best=null;
+  for(let i=0;i<W*H;i++){if(m[i]<0)continue;const st=[i],f=[0,1,2,3,4,5].map(()=>({n:0,x:0,y:0}));let n=0;
+    const take=p=>{const c=f[m[p]];c.n++;c.x+=p%W;c.y+=p/W|0;n++;m[p]=-1;};take(i);
+    const kinds=[];while(st.length){const p=st.pop();for(const q of[p+1,p-1,p+W,p-W,p+2*W,p-2*W])if(m[q]>=0){take(q);st.push(q);}}
+    if(!best||n>best.n)best={n,f};}
+  if(!best||best.n<150)return;
+  const [a,b]=best.f.map((c,k)=>({...c,k})).sort((x,y)=>y.n-x.n),two=b.n>best.n*.15&&(a.k>3?b.k<4:(b.k>3||(a.k-b.k)%2!==0));
+  if((a.n+(two?b.n:0))<best.n*.7)return;
+  const nA=V(FACES[a.k].n);
+  if(!two){const fix=new THREE.Quaternion().setFromUnitVectors(nA.clone().applyQuaternion(target),V([0,0,1]));target.premultiply(fix);return;}
+  const dir=new THREE.Vector2(b.x/b.n-a.x/a.n,a.y/a.n-b.y/b.n).normalize(),t=Math.min(.8,Math.atan(b.n/a.n)),S=Math.sin(t),C=Math.cos(t);
+  const nB=V(FACES[b.k].n),vA=V([-dir.x*S,-dir.y*S,C]),vB=V([dir.x*C,dir.y*C,S]);
+  const basis=(x,y)=>new THREE.Matrix4().makeBasis(x,y,x.clone().cross(y));
+  target.setFromRotationMatrix(basis(vA,vB).multiply(basis(nA,nB).transpose()));
+},80);
+
+/* camera switch: if the phone will not release the camera, reload on the other one */
+$('flip').onclick=async()=>{if(flipping)return;flipping=true;const old=facing;facing=old==='user'?'environment':'user';
+  try{await startCam();}catch(e){try{localStorage.setItem('flip',facing);save();location.reload();return;}catch(x){say('Camera switch failed: '+e.name);}}flipping=false;};
+(async()=>{let f;try{f=localStorage.getItem('flip');localStorage.removeItem('flip');}catch(e){}
+  if(!f)return;facing=f;await sleep(1200);
+  try{await startCam();}catch(e){facing=f==='user'?'environment':'user';try{await startCam();}catch(x){return;}say('The other camera did not open: '+e.name);}
+  $('start').hidden=true;reset();})();
+
+/* style presets */
+const LOOKS={Speed:{round:.22,gap:.015,body:'auto',col:['#00d455','#ff2448','#1fb6ff','#ff8a00','#ffffff','#ffe600']},
+  Pillow:{round:.4,gap:.04,body:'#0d0d10',col:[]},Classic:{round:.06,gap:.02,body:'#0d0d10',col:['#009b48','#b71234','#0046ad','#ff5800','#ffffff','#ffd500']},
+  Frost:{round:.18,gap:.03,body:'#e8eaf0',col:['#5fd39a','#ff7b8a','#72a8ff','#ffb46b','#ffffff','#ffe98a']},
+  Neon:{round:.25,gap:.08,body:'#0d0d10',col:['#39ff14','#ff1f6b','#00e5ff','#ff9100','#f4f4ff','#f7ff00']}};
+const style0=stylePanel;stylePanel=()=>{const r=el('div',panel,'','row');
+  Object.entries(LOOKS).forEach(([n,v])=>btn(r,n,()=>{look={...v,col:[...v.col]};anim=null;restyle();show('style');}));style0();};
+show(tab);
